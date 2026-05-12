@@ -147,10 +147,31 @@ public sealed partial class PolygonMesh : IJsonConvert
 		}
 	}
 
+	private bool _isDirty;
+
 	/// <summary>
 	/// Has there been changes to the mesh that need rebuilding?
 	/// </summary>
-	public bool IsDirty { get; internal set; }
+	public bool IsDirty
+	{
+		get => _isDirty;
+		internal set
+		{
+			if ( value && !_isDirty )
+				Log.Info( $"PolygonMesh.IsDirty = true\n{System.Environment.StackTrace}" );
+			_isDirty = value;
+		}
+	}
+
+	/// <summary>
+	/// Force a full rebuild on the next tick. Use this after a batch of
+	/// vertex-only edits that took the fast path, to resync normals,
+	/// triangulation and collision/trace meshes.
+	/// </summary>
+	public void MarkDirty()
+	{
+		IsDirty = true;
+	}
 
 	/// <summary>
 	/// Has there been changes to the vertex data?
@@ -3279,7 +3300,20 @@ public sealed partial class PolygonMesh : IJsonConvert
 
 		Positions[hVertex] = position;
 
-		IsDirty = true;
+		// If the model hasn't been built yet, fall back to a full rebuild.
+		// Otherwise mark the incoming half-edges so UpdateVertexData can patch
+		// the existing vertex buffer in place without retriangulating.
+		if ( _halfEdgeToMeshVertices.Count == 0 )
+		{
+			IsDirty = true;
+			return;
+		}
+
+		if ( Topology.GetIncomingHalfEdgesConnectedToVertex( hVertex, out var incomingEdges ) )
+		{
+			for ( int i = 0; i < incomingEdges.Count; i++ )
+				_dirtyHalfEdges.Add( incomingEdges[i] );
+		}
 	}
 
 	/// <summary>
@@ -3529,10 +3563,17 @@ public sealed partial class PolygonMesh : IJsonConvert
 
 				var texCoord = new Vector2( u / MathF.Max( textureSize.x, 1.0f ), v / MathF.Max( textureSize.y, 1.0f ) );
 				TextureCoord[hFaceVertex] = texCoord;
+
+				// Mark the face-vertex dirty so UpdateVertexData can patch the
+				// existing vertex buffer in place. Fall through to IsDirty below
+				// if the model hasn't been built yet.
+				if ( _halfEdgeToMeshVertices.Count > 0 )
+					_dirtyHalfEdges.Add( hFaceVertex );
 			}
 		}
 
-		IsDirty = true;
+		if ( _halfEdgeToMeshVertices.Count == 0 )
+			IsDirty = true;
 	}
 
 	private static bool CalcTextureBasisFromUVs( Vector3[] vVertPos, Vector2[] vTexCoord, out Vector3 vOutU, out Vector3 vOutV )
@@ -4060,6 +4101,11 @@ public sealed partial class PolygonMesh : IJsonConvert
 	readonly List<Submesh> _submeshes = [];
 	readonly Dictionary<FaceHandle, Vector3> _faceNormalCache = [];
 
+	// Cached triangle index lists per face, keyed by face handle. The cache is
+	// preserved across rebuilds and avoids re-running TriangulatePolygon for
+	// faces whose vertex count is unchanged.
+	readonly Dictionary<FaceHandle, int[]> _faceTriangulationCache = [];
+
 	internal void UpdateVertexData()
 	{
 		if ( _dirtyHalfEdges.Count == 0 ) return;
@@ -4070,6 +4116,8 @@ public sealed partial class PolygonMesh : IJsonConvert
 		{
 			var blend = Blends[hEdge];
 			var color = Colors[hEdge];
+			var texcoord = TextureCoord[hEdge];
+			var position = Positions[Topology.GetEndVertexConnectedToEdge( hEdge )];
 
 			if ( _halfEdgeToMeshVertices.TryGetValue( hEdge, out var refs ) )
 			{
@@ -4077,6 +4125,8 @@ public sealed partial class PolygonMesh : IJsonConvert
 				{
 					var vertices = _submeshes[vertex.SubmeshIndex].Vertices;
 					var v = vertices[vertex.VertexIndex];
+					v.Position = position;
+					v.Texcoord = texcoord;
 					v.Blend = blend;
 					v.Color = color;
 					vertices[vertex.VertexIndex] = v;
@@ -4091,6 +4141,7 @@ public sealed partial class PolygonMesh : IJsonConvert
 			var submesh = _submeshes[submeshIndex];
 			var mesh = submesh.Mesh;
 			mesh.SetVertexBufferData( submesh.Vertices );
+			mesh.Bounds = BBox.FromPoints( submesh.Vertices.Select( x => x.Position ) );
 		}
 
 		_dirtyHalfEdges.Clear();
@@ -5504,7 +5555,16 @@ public sealed partial class PolygonMesh : IJsonConvert
 			.Select( x => Positions[x] )
 			.ToArray();
 
-		var faceIndices = Mesh.TriangulatePolygon( vertexPositions );
+		// Reuse the cached triangulation when the face vertex count is unchanged.
+		// A triangle fan over an N-gon always produces (N-2) triangles; if that
+		// matches, the cached indices are still valid.
+		var expectedIndexCount = Math.Max( 0, vertexPositions.Length - 2 ) * 3;
+		if ( !_faceTriangulationCache.TryGetValue( hFace, out var faceIndices ) || faceIndices.Length != expectedIndexCount )
+		{
+			faceIndices = Mesh.TriangulatePolygon( vertexPositions );
+			_faceTriangulationCache[hFace] = faceIndices;
+		}
+
 		if ( faceIndices.Length < 3 )
 			return;
 
@@ -5816,6 +5876,26 @@ public sealed partial class PolygonMesh : IJsonConvert
 		}
 
 		return any;
+	}
+
+	/// <summary>
+	/// Get the unique faces that touch the given vertex.
+	/// </summary>
+	public bool GetFacesConnectedToVertex( VertexHandle hVertex, out List<FaceHandle> faces )
+	{
+		faces = [];
+
+		if ( !Topology.GetIncomingHalfEdgesConnectedToVertex( hVertex, out var incoming ) )
+			return false;
+
+		for ( int i = 0; i < incoming.Count; i++ )
+		{
+			var hFace = Topology.GetFaceConnectedToHalfEdge( incoming[i] );
+			if ( hFace.IsValid && !faces.Contains( hFace ) )
+				faces.Add( hFace );
+		}
+
+		return faces.Count > 0;
 	}
 
 	public void FindFaceIslands( IReadOnlyList<FaceHandle> faces, out List<List<FaceHandle>> outFaces )

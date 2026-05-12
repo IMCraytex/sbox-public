@@ -1,4 +1,6 @@
-﻿namespace Editor.MeshEditor;
+﻿using HalfEdgeMesh;
+
+namespace Editor.MeshEditor;
 
 public abstract class SelectionTool : EditorTool
 {
@@ -763,18 +765,41 @@ public abstract class SelectionTool<T>( MeshTool tool ) : SelectionTool where T 
 			}
 		}
 
-		var meshes = _transformVertices
-			.Select( x => x.Key.Component.Mesh )
-			.Distinct();
-
-		foreach ( var mesh in meshes )
+		// Recompute texcoords only for faces touching the moved verts, not the
+		// whole mesh - otherwise every face-vertex ends up in the dirty set every
+		// frame which defeats the in-place vertex buffer update.
+		foreach ( var group in _transformVertices.Keys.GroupBy( x => x.Component ) )
 		{
-			mesh.ComputeFaceTextureCoordinatesFromParameters();
+			var mesh = group.Key.Mesh;
+			if ( mesh is null )
+				continue;
+
+			var faces = new HashSet<FaceHandle>();
+			foreach ( var vertex in group )
+			{
+				if ( !mesh.GetFacesConnectedToVertex( vertex.Handle, out var connected ) )
+					continue;
+
+				for ( int i = 0; i < connected.Count; i++ )
+					faces.Add( connected[i] );
+			}
+
+			if ( faces.Count > 0 )
+				mesh.ComputeFaceTextureCoordinatesFromParameters( faces );
 		}
 	}
 
 	protected override void OnEndDrag()
 	{
+		// During the drag we patched positions/uvs in place via the fast path.
+		// Force a clean rebuild now so normals, triangulation, collision and
+		// trace meshes resync to the final state.
+		foreach ( var component in _transformVertices.Keys.Select( x => x.Component ).Distinct() )
+		{
+			if ( component.IsValid() && component.Mesh != null )
+				component.Mesh.MarkDirty();
+		}
+
 		_transformVertices.Clear();
 		_transformFaces = null;
 
