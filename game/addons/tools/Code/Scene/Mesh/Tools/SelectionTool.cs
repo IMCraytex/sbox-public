@@ -456,6 +456,9 @@ public abstract class SelectionTool<T>( MeshTool tool ) : SelectionTool where T 
 	{
 		using ( Gizmo.ObjectScope( mesh.GameObject, mesh.WorldTransform ) )
 		{
+			// Cache to avoid refetching later.
+			var edges = mesh.Mesh.GetEdges().ToArray();
+
 			using ( Gizmo.Scope( "Edges" ) )
 			{
 				var edgeColor = new Color( 0.3137f, 0.7843f, 1.0f, 1f );
@@ -463,42 +466,35 @@ public abstract class SelectionTool<T>( MeshTool tool ) : SelectionTool where T 
 				Gizmo.Draw.LineThickness = 1;
 				Gizmo.Draw.IgnoreDepth = true;
 				Gizmo.Draw.Color = edgeColor.Darken( 0.3f ).WithAlpha( 0.1f );
-
-				foreach ( var v in mesh.Mesh.GetEdges() )
-				{
-					Gizmo.Draw.Line( v );
-				}
+				Gizmo.Draw.Lines( edges );
 
 				Gizmo.Draw.Color = edgeColor;
 				Gizmo.Draw.IgnoreDepth = false;
 				Gizmo.Draw.LineThickness = 2;
-
-				foreach ( var v in mesh.Mesh.GetEdges() )
-				{
-					Gizmo.Draw.Line( v );
-				}
+				Gizmo.Draw.Lines( edges );
 			}
 
 			if ( DrawVertices )
 			{
 				var vertexColor = new Color( 1.0f, 1.0f, 0.3f, 1f );
+				var positions = mesh.Mesh.GetVertexPositions().ToArray();
 
 				using ( Gizmo.Scope( "Vertices" ) )
 				{
 					Gizmo.Draw.IgnoreDepth = true;
 					Gizmo.Draw.Color = vertexColor.Darken( 0.3f ).WithAlpha( 0.2f );
 
-					foreach ( var v in mesh.Mesh.GetVertexPositions() )
+					for ( int i = 0; i < positions.Length; i++ )
 					{
-						Gizmo.Draw.Sprite( v, 8, null, false );
+						Gizmo.Draw.Sprite( positions[i], 8, null, false );
 					}
 
 					Gizmo.Draw.Color = vertexColor;
 					Gizmo.Draw.IgnoreDepth = false;
 
-					foreach ( var v in mesh.Mesh.GetVertexPositions() )
+					for ( int i = 0; i < positions.Length; i++ )
 					{
-						Gizmo.Draw.Sprite( v, 8, null, false );
+						Gizmo.Draw.Sprite( positions[i], 8, null, false );
 					}
 				}
 			}
