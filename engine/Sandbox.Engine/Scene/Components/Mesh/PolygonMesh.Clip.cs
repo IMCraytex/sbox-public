@@ -337,4 +337,142 @@ partial class PolygonMesh
 
 		IsDirty = true;
 	}
+
+	/// <summary>
+	/// Splits a convex rectangle (four coplanar points lying inside <paramref name="hFace"/>) out of a face so it
+	/// becomes its own face surrounded by border faces, without using any boolean operation. The rectangle is carved
+	/// as the intersection of four perpendicular plane cuts, so it works on quads and n-gons and leaves clean topology.
+	/// Returns the inner rectangle face, or <see cref="FaceHandle.Invalid"/> if the rectangle could not be carved.
+	/// The new faces inherit the source face's material and texture projection. The caller is responsible for
+	/// wrapping this in an undo scope; this method marks the mesh dirty but does not rebuild texture coordinates.
+	/// </summary>
+	/// <param name="hFace">Face to carve the rectangle out of.</param>
+	/// <param name="rectPoints">Four mesh-space points, coplanar with the face and lying inside it, in perimeter order.</param>
+	/// <param name="outBorderFaces">Optional list that receives the surrounding border faces created by the cuts.</param>
+	public FaceHandle SplitInteriorRectFromFace( FaceHandle hFace, IReadOnlyList<Vector3> rectPoints, List<FaceHandle> outBorderFaces = null )
+	{
+		if ( rectPoints is null || rectPoints.Count != 4 )
+			return FaceHandle.Invalid;
+
+		if ( IsFaceInMesh( hFace ) == false )
+			return FaceHandle.Invalid;
+
+		// Reject degenerate rectangles (zero-length edges or near-zero area).
+		var rectCenter = (rectPoints[0] + rectPoints[1] + rectPoints[2] + rectPoints[3]) * 0.25f;
+		for ( int i = 0; i < 4; ++i )
+		{
+			if ( rectPoints[i].Distance( rectPoints[(i + 1) % 4] ) < 0.01f )
+				return FaceHandle.Invalid;
+		}
+
+		ComputeFaceNormal( hFace, out var faceNormal );
+
+		// Every corner must lie inside the face, otherwise the cuts would carve geometry that doesn't exist.
+		for ( int i = 0; i < 4; ++i )
+		{
+			if ( !IsPointInsideFace( hFace, rectPoints[i], faceNormal ) )
+				return FaceHandle.Invalid;
+		}
+
+		var current = hFace;
+		var newEdges = new List<HalfEdgeHandle>();
+
+		for ( int i = 0; i < 4; ++i )
+		{
+			var a = rectPoints[i];
+			var b = rectPoints[(i + 1) % 4];
+
+			var edgeDir = (b - a).Normal;
+			var planeNormal = faceNormal.Cross( edgeDir ).Normal;
+
+			// Orient the plane so its positive side faces the rectangle's interior.
+			if ( Vector3.Dot( planeNormal, rectCenter - a ) < 0.0f )
+				planeNormal = -planeNormal;
+
+			var plane = new Plane( planeNormal, Vector3.Dot( planeNormal, a ) );
+
+			newEdges.Clear();
+			ClipFacesByPlaneAndCap( [current], plane, removeFacesBehindPlane: false, attemptToCap: false, newEdges );
+
+			// The cut splits 'current' in two; keep the half that still contains the rectangle's center.
+			var center = FindFaceContainingPoint( newEdges, current, rectCenter, faceNormal );
+			if ( center == FaceHandle.Invalid )
+				return FaceHandle.Invalid;
+
+			current = center;
+		}
+
+		if ( outBorderFaces is not null )
+		{
+			// Border faces are every face touched by the cut edges except the inner rectangle.
+			var seen = new HashSet<FaceHandle>();
+			foreach ( var edge in newEdges )
+			{
+				Topology.GetFacesConnectedToFullEdge( edge, out var fa, out var fb );
+				if ( fa.IsValid && fa != current && seen.Add( fa ) ) outBorderFaces.Add( fa );
+				if ( fb.IsValid && fb != current && seen.Add( fb ) ) outBorderFaces.Add( fb );
+			}
+		}
+
+		IsDirty = true;
+
+		return current;
+	}
+
+	/// <summary>
+	/// Among the faces adjacent to the freshly-cut edges (and the face that was cut), returns the one that contains
+	/// the given point in the face plane. Used to track the rectangle interior across successive plane cuts.
+	/// </summary>
+	private FaceHandle FindFaceContainingPoint( IReadOnlyList<HalfEdgeHandle> cutEdges, FaceHandle cutFace, Vector3 point, Vector3 normal )
+	{
+		var candidates = new List<FaceHandle>();
+		if ( cutFace.IsValid && IsFaceInMesh( cutFace ) )
+			candidates.Add( cutFace );
+
+		foreach ( var edge in cutEdges )
+		{
+			Topology.GetFacesConnectedToFullEdge( edge, out var fa, out var fb );
+			if ( fa.IsValid && !candidates.Contains( fa ) ) candidates.Add( fa );
+			if ( fb.IsValid && !candidates.Contains( fb ) ) candidates.Add( fb );
+		}
+
+		foreach ( var face in candidates )
+		{
+			if ( IsPointInsideFace( face, point, normal ) )
+				return face;
+		}
+
+		return FaceHandle.Invalid;
+	}
+
+	/// <summary>
+	/// 2D point-in-polygon test for a point projected onto the face plane.
+	/// </summary>
+	private bool IsPointInsideFace( FaceHandle hFace, Vector3 point, Vector3 normal )
+	{
+		var verts = GetFaceVertexPositions( hFace, Transform.Zero ).ToArray();
+		if ( verts.Length < 3 )
+			return false;
+
+		var u = (MathF.Abs( normal.z ) < 0.9f ? Vector3.Up : Vector3.Right).Cross( normal ).Normal;
+		var v = normal.Cross( u );
+
+		var p = new Vector2( point.Dot( u ), point.Dot( v ) );
+		var poly = new Vector2[verts.Length];
+		for ( int i = 0; i < verts.Length; ++i )
+			poly[i] = new Vector2( verts[i].Dot( u ), verts[i].Dot( v ) );
+
+		var inside = false;
+		for ( int i = poly.Length - 1, j = 0; j < poly.Length; i = j++ )
+		{
+			if ( ((poly[i].y > p.y) != (poly[j].y > p.y)) &&
+				 (p.x < (poly[j].x - poly[i].x) * (p.y - poly[i].y) /
+				 (poly[j].y - poly[i].y + 1e-20f) + poly[i].x) )
+			{
+				inside = !inside;
+			}
+		}
+
+		return inside;
+	}
 }

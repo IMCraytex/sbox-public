@@ -134,7 +134,19 @@ partial class FaceTool
 				grid.AddStretchCell();
 
 				group.Add( grid );
+
+				var row2 = Layout.Row();
+				row2.Spacing = 4;
+
+				CreateButton( "Push/Pull", "open_in_full", "mesh.pushpull-tool", OpenPushPullTool, true, row2 );
+				CreateButton( "Rectangle / Window", "crop_square", "mesh.face-rect-tool", OpenFaceRectTool, true, row2 );
+
+				row2.AddStretchCell();
+
+				group.Add( row2 );
 			}
+
+			BuildVolumeUI();
 
 			BuildTextureUI( so, target );
 
@@ -252,6 +264,51 @@ partial class FaceTool
 			var tool = new EdgeCutTool( nameof( FaceTool ) );
 			tool.Manager = _meshTool.Manager;
 			_meshTool.CurrentTool = tool;
+		}
+
+		[Shortcut( "mesh.pushpull-tool", "", typeof( SceneViewWidget ) )]
+		void OpenPushPullTool()
+		{
+			var tool = new PushPullTool( nameof( FaceTool ) );
+			tool.Manager = _meshTool.Manager;
+			_meshTool.CurrentTool = tool;
+		}
+
+		[Shortcut( "mesh.face-rect-tool", "", typeof( SceneViewWidget ) )]
+		void OpenFaceRectTool()
+		{
+			var tool = new FaceRectTool( nameof( FaceTool ) );
+			tool.Manager = _meshTool.Manager;
+			_meshTool.CurrentTool = tool;
+		}
+
+		void BuildVolumeUI()
+		{
+			var toolSo = _faceTool.GetSerialized();
+			var group = AddGroup( "Create Volume", collapsible: true );
+
+			var typeControl = ControlWidget.Create( toolSo.GetProperty( nameof( FaceTool.VolumeType ) ) );
+			typeControl.FixedHeight = Theme.ControlHeight;
+			group.Add( typeControl );
+
+			var padControl = ControlWidget.Create( toolSo.GetProperty( nameof( FaceTool.VolumePadding ) ) );
+			padControl.FixedHeight = Theme.ControlHeight;
+			group.Add( padControl );
+
+			{
+				var row = Layout.Row();
+				row.Spacing = 4;
+
+				var previewControl = ControlWidget.Create( toolSo.GetProperty( nameof( FaceTool.VolumePreview ) ) );
+				previewControl.FixedHeight = Theme.ControlHeight;
+				row.Add( previewControl );
+				row.Add( new Label { Text = "Show Preview" } );
+				row.AddStretchCell();
+
+				group.Add( row );
+			}
+
+			CreateButton( "Create Volume", "add_box", "", () => _faceTool.CreateVolume(), _faces.Length > 0, group );
 		}
 
 		[Shortcut( "mesh.fast-texture-tool", "CTRL+G", typeof( SceneViewWidget ) )]
