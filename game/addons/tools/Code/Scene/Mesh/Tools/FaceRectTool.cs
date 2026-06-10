@@ -1,12 +1,15 @@
+using HalfEdgeMesh;
+
 namespace Editor.MeshEditor;
 
 /// <summary>
-/// SketchUp-style rectangle tool. Draw a rectangle on an existing face; it is split out as its own face
-/// (via <see cref="PolygonMesh.SplitInteriorRectFromFace"/>) and can then be pushed inward to form a
-/// window recess. Launched from the Face tool and returns to it when finished or cancelled.
+/// Draw a rectangle on a wall and push it in. The rectangle is carved across every front-facing face it overlaps
+/// (so it can be bigger than a single face), then the carved region is pushed inward: a shallow push recesses it
+/// with reveal walls, pushing past the wall thickness clamps to "Cut Through" and carves a welded opening (the
+/// matching region on the back is removed too).
 /// </summary>
 [Alias( "tools.face-rect-tool" )]
-public sealed class FaceRectTool( string returnTool = nameof( FaceTool ) ) : EditorTool
+public sealed partial class FaceRectTool( string returnTool = nameof( FaceTool ) ) : EditorTool
 {
 	enum Stage
 	{
@@ -25,10 +28,20 @@ public sealed class FaceRectTool( string returnTool = nameof( FaceTool ) ) : Edi
 	Vector3 _corner1;
 	Vector3 _corner2;
 
-	MeshFace _inner;
+	// Rectangle in mesh-local space + basis, captured at carve time.
+	MeshComponent _component;
+	Vector3 _localNormal;
+	Vector3 _origin, _u, _v;
+	float _width, _height;
+
+	List<FaceHandle> _inner = new();
 	bool _dragging;
 	Vector3 _pushStart;
 	float _offset;
+	float _thickness;
+	bool _hasThickness;
+
+	bool IsThroughCut => _offset < 0.0f && _hasThickness && -_offset >= _thickness - 0.01f;
 
 	public override void OnUpdate()
 	{
@@ -46,7 +59,7 @@ public sealed class FaceRectTool( string returnTool = nameof( FaceTool ) ) : Edi
 			UpdatePush();
 	}
 
-	// ---- Stage 1: draw the rectangle on a face ------------------------------
+	// ---- Stage 1: draw the rectangle ----------------------------------------
 
 	void UpdateDrawRect()
 	{
@@ -58,19 +71,23 @@ public sealed class FaceRectTool( string returnTool = nameof( FaceTool ) ) : Edi
 
 			DrawFaceOutline( hover, Color.Yellow );
 
+			hover.Component.Mesh.ComputeFaceNormal( hover.Handle, out var hoverNormal );
+			var worldHoverNormal = hover.Transform.NormalToWorld( hoverNormal ).Normal;
+			var hoverBasis = Rotation.LookAt( worldHoverNormal );
+			var snapped = SnapToPlane( hitPos, hoverBasis );
+
+			var dotSize = 3.0f * Gizmo.Camera.Position.Distance( snapped ) / 1000.0f;
+			Gizmo.Draw.Color = Color.White;
+			Gizmo.Draw.SolidSphere( snapped, dotSize );
+
 			if ( Gizmo.WasLeftMousePressed )
 			{
-				hover.Component.Mesh.ComputeFaceNormal( hover.Handle, out var localNormal );
-
 				_face = hover;
-				_worldNormal = hover.Transform.NormalToWorld( localNormal ).Normal;
+				_worldNormal = worldHoverNormal;
 				_facePlane = new Plane( hitPos, _worldNormal );
-
-				var vAxis = SelectionTool.ComputeTextureVAxis( _worldNormal );
-				_basis = Rotation.LookAt( _worldNormal, vAxis * -1.0f );
-
-				_corner1 = SnapToPlane( hitPos );
-				_corner2 = _corner1;
+				_basis = hoverBasis;
+				_corner1 = snapped;
+				_corner2 = snapped;
 				_drawing = true;
 			}
 
@@ -86,107 +103,250 @@ public sealed class FaceRectTool( string returnTool = nameof( FaceTool ) ) : Edi
 		if ( !Gizmo.IsLeftMouseDown )
 		{
 			_drawing = false;
-			TrySplit( rect );
+			Carve( rect );
 		}
 	}
 
-	void TrySplit( Vector3[] worldRect )
+	void Carve( Vector3[] worldRect )
 	{
-		if ( !_face.IsValid() )
+		if ( !_face.IsValid() || RectArea( worldRect ) < 1.0f )
 		{
 			Cancel();
 			return;
 		}
 
-		var component = _face.Component;
+		_component = _face.Component;
 		var transform = _face.Transform;
-		var localRect = worldRect.Select( p => transform.PointToLocal( p ) ).ToList();
+		var mesh = _component.Mesh;
+
+		_localNormal = (_component.WorldRotation.Inverse * _worldNormal).Normal;
+		var lr = worldRect.Select( p => transform.PointToLocal( p ) ).ToArray();
+		_origin = lr[0];
+		_u = (lr[1] - lr[0]).Normal;
+		_v = (lr[3] - lr[0]).Normal;
+		_width = (lr[1] - lr[0]).Length;
+		_height = (lr[3] - lr[0]).Length;
 
 		using var scope = SceneEditorSession.Scope();
 
-		FaceHandle inner = default;
-
-		using ( SceneEditorSession.Active.UndoScope( "Split Rectangle" )
-			.WithComponentChanges( component )
+		using ( SceneEditorSession.Active.UndoScope( "Carve Rectangle" )
+			.WithComponentChanges( _component )
 			.Push() )
 		{
-			inner = component.Mesh.SplitInteriorRectFromFace( _face.Handle, localRect );
-			component.Mesh.ComputeFaceTextureCoordinatesFromParameters();
-			component.RebuildMesh();
+			// Carve across all FRONT faces the rectangle overlaps (not the opposite side).
+			CarveColumn( mesh, lr, front: true );
+			_inner = GatherInner( mesh, front: true );
+
+			mesh.ComputeFaceTextureCoordinatesFromParameters();
+			_component.RebuildMesh();
 		}
 
-		if ( !inner.IsValid )
+		if ( _inner.Count == 0 )
 		{
-			// Rectangle didn't fit inside the face; let the user try again.
-			_face = default;
+			Cancel();
 			return;
 		}
 
-		_inner = new MeshFace( component, inner );
 		Selection.Clear();
-		Selection.Add( _inner );
+		foreach ( var f in _inner )
+			Selection.Add( new MeshFace( _component, f ) );
 
-		_stage = Stage.Push;
-		_pushStart = transform.PointToWorld( _inner.Center );
+		// Push origin = world centre of the rectangle on the surface.
+		_pushStart = transform.PointToWorld( _origin + _u * (_width * 0.5f) + _v * (_height * 0.5f) );
 		_offset = 0.0f;
+		_thickness = MeshPushPull.WallThickness( mesh, _inner[0] );
+		_hasThickness = _thickness >= 1.0f;
+		_stage = Stage.Push;
 	}
 
-	// ---- Stage 2: push the new face inward ----------------------------------
+	// ---- Stage 2: push the carved region ------------------------------------
 
 	void UpdatePush()
 	{
-		if ( !_inner.IsValid() )
+		if ( _component is null || !_component.IsValid() || _inner.Count == 0 )
 		{
 			Cancel();
 			return;
 		}
 
-		DrawFaceOutline( _inner, Color.Cyan );
-
-		if ( !_dragging )
+		if ( _dragging )
 		{
-			if ( Gizmo.WasLeftMousePressed )
+			_offset = SnapOffset( ClosestDistanceAlongAxis( _pushStart, _worldNormal, Gizmo.CurrentRay ) );
+			if ( _hasThickness && _offset < -_thickness )
+				_offset = -_thickness;
+
+			if ( !Gizmo.IsLeftMouseDown )
 			{
-				_dragging = true;
-				_offset = 0.0f;
+				Commit();
+				Cancel();
+				return;
 			}
-
-			return;
 		}
-
-		_offset = SnapOffset( ClosestDistanceAlongAxis( _pushStart, _worldNormal, Gizmo.CurrentRay ) );
-		DrawPushPreview();
-
-		if ( !Gizmo.IsLeftMouseDown )
+		else if ( Gizmo.WasLeftMousePressed )
 		{
-			Commit();
-			Cancel();
+			_dragging = true;
+			_offset = 0.0f;
 		}
+
+		DrawPushPreview();
 	}
 
 	void Commit()
 	{
-		if ( MathF.Abs( _offset ) < 0.01f || !_inner.IsValid() )
+		var through = IsThroughCut;
+		if ( !through && MathF.Abs( _offset ) < 0.01f )
 			return;
 
-		var component = _inner.Component;
-		var handle = _inner.Handle;
+		var mesh = _component.Mesh;
+		var n = _localNormal;
+		var faces = _inner.Where( f => f.IsValid ).ToArray();
+		if ( faces.Length == 0 )
+			return;
 
 		using var scope = SceneEditorSession.Scope();
 
-		using ( SceneEditorSession.Active.UndoScope( "Push Window" )
-			.WithComponentChanges( component )
+		using ( SceneEditorSession.Active.UndoScope( through ? "Cut Window Through" : "Push Window" )
+			.WithComponentChanges( _component )
 			.Push() )
 		{
-			var localOffset = component.WorldRotation.Inverse * (_worldNormal * _offset);
-			component.Mesh.ExtrudeFaces( [handle], out var newFaces, out _, localOffset );
-			component.Mesh.ComputeFaceTextureCoordinatesFromParameters();
-			component.RebuildMesh();
+			List<FaceHandle> backInner = null;
+			if ( through )
+			{
+				// Carve and collect the matching region on the back side, to remove it.
+				CarveColumn( mesh, RectLocal(), front: false );
+				backInner = GatherInner( mesh, front: false );
+			}
 
-			Selection.Clear();
-			foreach ( var hFace in newFaces )
-				Selection.Add( new MeshFace( component, hFace ) );
+			// Extrude the front region by the push offset (negative = inward) -> reveal walls follow the carved edges.
+			mesh.ExtrudeFaces( faces, out var capFaces, out var wallFaces, n * _offset );
+
+			foreach ( var wall in wallFaces )
+				mesh.TextureAlignToGrid( mesh.Transform, wall );
+
+			if ( through )
+			{
+				var remove = new List<FaceHandle>( capFaces );
+				if ( backInner is not null )
+					remove.AddRange( backInner );
+
+				mesh.RemoveFaces( remove );
+				mesh.MergeVerticesWithinDistance( mesh.VertexHandles.ToList(), 0.1f, false, true, out _ );
+				Selection.Clear();
+			}
+			else
+			{
+				Selection.Clear();
+				foreach ( var f in capFaces )
+					Selection.Add( new MeshFace( _component, f ) );
+			}
+
+			mesh.ComputeFaceTextureCoordinatesFromParameters();
+			_component.RebuildMesh();
 		}
+	}
+
+	// ---- Multi-face carve ---------------------------------------------------
+
+	Vector3[] RectLocal()
+	{
+		return
+		[
+			_origin,
+			_origin + _u * _width,
+			_origin + _u * _width + _v * _height,
+			_origin + _v * _height,
+		];
+	}
+
+	void CarveColumn( PolygonMesh mesh, Vector3[] lr, bool front )
+	{
+		var center = (lr[0] + lr[1] + lr[2] + lr[3]) * 0.25f;
+		var edges = new List<HalfEdgeHandle>();
+
+		for ( int i = 0; i < 4; i++ )
+		{
+			var a = lr[i];
+			var b = lr[(i + 1) % 4];
+			var edgeDir = (b - a).Normal;
+			var planeNormal = _localNormal.Cross( edgeDir ).Normal;
+			if ( Vector3.Dot( planeNormal, center - a ) < 0 )
+				planeNormal = -planeNormal;
+
+			var plane = new Plane( planeNormal, Vector3.Dot( planeNormal, a ) );
+			var candidates = GatherOverlapping( mesh, front );
+			if ( candidates.Count > 0 )
+				mesh.ClipFacesByPlaneAndCap( candidates, plane, removeFacesBehindPlane: false, attemptToCap: false, edges );
+		}
+	}
+
+	List<FaceHandle> GatherOverlapping( PolygonMesh mesh, bool front )
+	{
+		const float margin = 1.0f;
+		var result = new List<FaceHandle>();
+
+		foreach ( var face in mesh.FaceHandles )
+		{
+			if ( !MatchesSide( mesh, face, front ) )
+				continue;
+
+			float minU = float.MaxValue, maxU = float.MinValue, minV = float.MaxValue, maxV = float.MinValue;
+			foreach ( var p in mesh.GetFaceVertexPositions( face, Transform.Zero ) )
+			{
+				var rel = p - _origin;
+				var cu = Vector3.Dot( rel, _u );
+				var cv = Vector3.Dot( rel, _v );
+				minU = MathF.Min( minU, cu ); maxU = MathF.Max( maxU, cu );
+				minV = MathF.Min( minV, cv ); maxV = MathF.Max( maxV, cv );
+			}
+
+			if ( maxU < -margin || minU > _width + margin || maxV < -margin || minV > _height + margin )
+				continue;
+
+			result.Add( face );
+		}
+
+		return result;
+	}
+
+	List<FaceHandle> GatherInner( PolygonMesh mesh, bool front )
+	{
+		const float inset = 0.5f;
+		var result = new List<FaceHandle>();
+
+		foreach ( var face in mesh.FaceHandles )
+		{
+			if ( !MatchesSide( mesh, face, front ) )
+				continue;
+
+			var rel = mesh.GetFaceCenter( face ) - _origin;
+			var cu = Vector3.Dot( rel, _u );
+			var cv = Vector3.Dot( rel, _v );
+
+			if ( cu >= inset && cu <= _width - inset && cv >= inset && cv <= _height - inset )
+				result.Add( face );
+		}
+
+		return result;
+	}
+
+	bool MatchesSide( PolygonMesh mesh, FaceHandle face, bool front )
+	{
+		mesh.ComputeFaceNormal( face, out var fn );
+		var facing = Vector3.Dot( fn, _localNormal );
+
+		// Distance of the face from the clicked plane along the normal (0 = on the clicked surface).
+		var dist = Vector3.Dot( mesh.GetFaceCenter( face ) - _origin, _localNormal );
+
+		const float planeTolerance = 2.0f;
+
+		if ( front )
+		{
+			// Coplanar with the clicked face — not a parallel wall behind, not the back side.
+			return facing > 0.9f && MathF.Abs( dist ) < planeTolerance;
+		}
+
+		// Back side: facing the opposite way and sitting at the back plane (one wall-thickness behind).
+		return facing < -0.9f && MathF.Abs( dist + _thickness ) < planeTolerance;
 	}
 
 	void Cancel()
@@ -216,11 +376,18 @@ public sealed class FaceRectTool( string returnTool = nameof( FaceTool ) ) : Edi
 		];
 	}
 
-	Vector3 SnapToPlane( Vector3 point )
+	static float RectArea( Vector3[] rect )
 	{
-		var local = point * _basis.Inverse;
+		return (rect[1] - rect[0]).Length * (rect[3] - rect[0]).Length;
+	}
+
+	Vector3 SnapToPlane( Vector3 point ) => SnapToPlane( point, _basis );
+
+	static Vector3 SnapToPlane( Vector3 point, Rotation basis )
+	{
+		var local = point * basis.Inverse;
 		local = Gizmo.Snap( local, new Vector3( 0, 1, 1 ) );
-		return local * _basis;
+		return local * basis;
 	}
 
 	static float SnapOffset( float offset )
@@ -268,25 +435,30 @@ public sealed class FaceRectTool( string returnTool = nameof( FaceTool ) ) : Edi
 
 	void DrawPushPreview()
 	{
-		var verts = _inner.Component.Mesh.GetFaceVertexPositions( _inner.Handle, _inner.Transform ).ToArray();
-		if ( verts.Length < 2 )
-			return;
-
+		var through = IsThroughCut;
 		var delta = _worldNormal * _offset;
 
-		Gizmo.Draw.Color = Color.Orange;
+		Gizmo.Draw.Color = through ? Color.Red : Color.Orange;
 		Gizmo.Draw.LineThickness = 2;
-		for ( int i = 0; i < verts.Length; ++i )
-		{
-			var a = verts[i];
-			var b = verts[(i + 1) % verts.Length];
 
-			Gizmo.Draw.Line( a, b );
-			Gizmo.Draw.Line( a + delta, b + delta );
-			Gizmo.Draw.Line( a, a + delta );
+		var transform = _component.WorldTransform;
+		foreach ( var f in _inner )
+		{
+			if ( !f.IsValid )
+				continue;
+
+			var verts = _component.Mesh.GetFaceVertexPositions( f, transform ).ToArray();
+			for ( int i = 0; i < verts.Length; ++i )
+			{
+				var a = verts[i];
+				var b = verts[(i + 1) % verts.Length];
+				Gizmo.Draw.Line( a, b );
+				Gizmo.Draw.Line( a + delta, b + delta );
+				Gizmo.Draw.Line( a, a + delta );
+			}
 		}
 
-		var center = verts.Aggregate( Vector3.Zero, ( sum, v ) => sum + v ) / verts.Length;
-		Gizmo.Draw.ScreenText( $"{_offset:0.#}", Gizmo.Camera.ToScreen( center + delta ), size: 16 );
+		var label = through ? "Cut Through" : $"{_offset:0.#}";
+		Gizmo.Draw.ScreenText( label, Gizmo.Camera.ToScreen( _pushStart + delta ), size: 16 );
 	}
 }

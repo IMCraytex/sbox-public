@@ -131,7 +131,6 @@ public sealed partial class FaceTool( MeshTool tool ) : SelectionTool<MeshFace>(
 
 		DrawBounds();
 		RenderSubdivisionPreview();
-		DrawVolumePreview();
 	}
 
 	public override void BuildSceneContextMenu( Menu menu, Ray ray, SceneTraceResult? trace )

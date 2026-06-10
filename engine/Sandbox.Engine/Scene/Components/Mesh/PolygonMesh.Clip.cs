@@ -354,39 +354,55 @@ partial class PolygonMesh
 		if ( rectPoints is null || rectPoints.Count != 4 )
 			return FaceHandle.Invalid;
 
+		return SplitConvexRegionFromFace( hFace, rectPoints, outBorderFaces );
+	}
+
+	/// <summary>
+	/// Carves a convex polygon (three or more coplanar points lying inside <paramref name="hFace"/>) out of a face
+	/// as the intersection of one perpendicular plane cut per polygon edge. Works on quads and n-gons.
+	/// </summary>
+	public FaceHandle SplitConvexRegionFromFace( FaceHandle hFace, IReadOnlyList<Vector3> points, List<FaceHandle> outBorderFaces = null )
+	{
+		if ( points is null || points.Count < 3 )
+			return FaceHandle.Invalid;
+
 		if ( IsFaceInMesh( hFace ) == false )
 			return FaceHandle.Invalid;
 
-		// Reject degenerate rectangles (zero-length edges or near-zero area).
-		var rectCenter = (rectPoints[0] + rectPoints[1] + rectPoints[2] + rectPoints[3]) * 0.25f;
-		for ( int i = 0; i < 4; ++i )
+		var count = points.Count;
+
+		// Reject degenerate polygons (zero-length edges).
+		var regionCenter = Vector3.Zero;
+		for ( int i = 0; i < count; ++i )
 		{
-			if ( rectPoints[i].Distance( rectPoints[(i + 1) % 4] ) < 0.01f )
+			regionCenter += points[i];
+			if ( points[i].Distance( points[(i + 1) % count] ) < 0.01f )
 				return FaceHandle.Invalid;
 		}
+		regionCenter /= count;
 
 		ComputeFaceNormal( hFace, out var faceNormal );
 
 		// Every corner must lie inside the face, otherwise the cuts would carve geometry that doesn't exist.
-		for ( int i = 0; i < 4; ++i )
+		for ( int i = 0; i < count; ++i )
 		{
-			if ( !IsPointInsideFace( hFace, rectPoints[i], faceNormal ) )
+			if ( !IsPointInsideFace( hFace, points[i], faceNormal ) )
 				return FaceHandle.Invalid;
 		}
 
 		var current = hFace;
 		var newEdges = new List<HalfEdgeHandle>();
 
-		for ( int i = 0; i < 4; ++i )
+		for ( int i = 0; i < count; ++i )
 		{
-			var a = rectPoints[i];
-			var b = rectPoints[(i + 1) % 4];
+			var a = points[i];
+			var b = points[(i + 1) % count];
 
 			var edgeDir = (b - a).Normal;
 			var planeNormal = faceNormal.Cross( edgeDir ).Normal;
 
-			// Orient the plane so its positive side faces the rectangle's interior.
-			if ( Vector3.Dot( planeNormal, rectCenter - a ) < 0.0f )
+			// Orient the plane so its positive side faces the region's interior.
+			if ( Vector3.Dot( planeNormal, regionCenter - a ) < 0.0f )
 				planeNormal = -planeNormal;
 
 			var plane = new Plane( planeNormal, Vector3.Dot( planeNormal, a ) );
@@ -394,8 +410,8 @@ partial class PolygonMesh
 			newEdges.Clear();
 			ClipFacesByPlaneAndCap( [current], plane, removeFacesBehindPlane: false, attemptToCap: false, newEdges );
 
-			// The cut splits 'current' in two; keep the half that still contains the rectangle's center.
-			var center = FindFaceContainingPoint( newEdges, current, rectCenter, faceNormal );
+			// The cut splits 'current' in two; keep the half that still contains the region's center.
+			var center = FindFaceContainingPoint( newEdges, current, regionCenter, faceNormal );
 			if ( center == FaceHandle.Invalid )
 				return FaceHandle.Invalid;
 
@@ -474,5 +490,135 @@ partial class PolygonMesh
 		}
 
 		return inside;
+	}
+
+	/// <summary>
+	/// Pushes <paramref name="frontFace"/> inward along its normal until it reaches the opposing wall, cutting a clean
+	/// hole right through the mesh. The face's outline becomes the opening; the matching area is removed from the
+	/// opposite face and the gap between them is walled with jamb faces. Use after carving a window opening with
+	/// <see cref="SplitInteriorRectFromFace"/>, or on any face to punch straight through a solid.
+	/// Returns false if there is no opposing wall (in which case nothing is changed).
+	/// </summary>
+	public bool CutHoleThroughFace( FaceHandle frontFace, out List<FaceHandle> connectingFaces )
+	{
+		connectingFaces = [];
+
+		if ( IsFaceInMesh( frontFace ) == false )
+			return false;
+
+		ComputeFaceNormal( frontFace, out var normal );
+
+		var frontCorners = GetFaceVertexPositions( frontFace, Transform.Zero ).ToArray();
+		if ( frontCorners.Length < 3 )
+			return false;
+
+		var center = GetFaceCenter( frontFace );
+
+		if ( !TryFindOppositeFace( frontFace, normal, center, out var backFace, out var thickness ) )
+			return false;
+
+		GetFacePlane( backFace, Transform.Zero, out var backPlane );
+
+		// Project the front opening onto the back face plane along the push direction.
+		var backPoints = new List<Vector3>( frontCorners.Length );
+		foreach ( var corner in frontCorners )
+		{
+			if ( !ProjectPointOntoPlane( corner, -normal, backPlane, out var hit ) )
+				return false;
+
+			backPoints.Add( hit );
+		}
+
+		// Carve the matching opening out of the back face. If the projection spans the whole back face the split
+		// fails and we just remove the entire back face instead.
+		var backInner = SplitConvexRegionFromFace( backFace, backPoints );
+		if ( !backInner.IsValid )
+			backInner = backFace;
+
+		// Extrude the front opening inward to meet the back face, building the jamb (reveal) walls.
+		ExtrudeFaces( [frontFace], out var movedFaces, out var jambFaces, -normal * thickness );
+		connectingFaces.AddRange( jambFaces );
+
+		// Remove the two coincident caps to open the tunnel through.
+		var toRemove = new List<FaceHandle>( movedFaces ) { backInner };
+		RemoveFaces( toRemove );
+
+		IsDirty = true;
+
+		return true;
+	}
+
+	/// <summary>
+	/// Distance from <paramref name="face"/> to the nearest opposing wall along its normal, if one exists.
+	/// Useful for deciding whether a push/pull drag has gone "all the way through".
+	/// </summary>
+	public bool TryGetWallThickness( FaceHandle face, out float thickness )
+	{
+		thickness = 0.0f;
+
+		if ( IsFaceInMesh( face ) == false )
+			return false;
+
+		ComputeFaceNormal( face, out var normal );
+		return TryFindOppositeFace( face, normal, GetFaceCenter( face ), out _, out thickness );
+	}
+
+	/// <summary>
+	/// Finds the nearest face that roughly opposes <paramref name="frontFace"/> and that the face center projects into
+	/// when travelling inward along -normal. Returns the distance to it in <paramref name="distance"/>.
+	/// </summary>
+	private bool TryFindOppositeFace( FaceHandle frontFace, Vector3 normal, Vector3 center, out FaceHandle backFace, out float distance )
+	{
+		backFace = FaceHandle.Invalid;
+		distance = 0.0f;
+
+		var best = float.MaxValue;
+
+		foreach ( var face in FaceHandles )
+		{
+			if ( face == frontFace )
+				continue;
+
+			ComputeFaceNormal( face, out var faceNormal );
+			if ( Vector3.Dot( faceNormal, normal ) > -0.5f )
+				continue;
+
+			GetFacePlane( face, Transform.Zero, out var plane );
+
+			if ( !ProjectPointOntoPlane( center, -normal, plane, out var hit ) )
+				continue;
+
+			var t = Vector3.Dot( hit - center, -normal );
+			if ( t <= 0.01f )
+				continue;
+
+			if ( !IsPointInsideFace( face, hit, faceNormal ) )
+				continue;
+
+			if ( t < best )
+			{
+				best = t;
+				backFace = face;
+			}
+		}
+
+		distance = best;
+		return backFace.IsValid;
+	}
+
+	/// <summary>
+	/// Intersects the ray (origin + t*dir) with the plane. Returns false if the ray is parallel to the plane.
+	/// </summary>
+	private static bool ProjectPointOntoPlane( Vector3 origin, Vector3 dir, Plane plane, out Vector3 hit )
+	{
+		hit = origin;
+
+		var denom = Vector3.Dot( plane.Normal, dir );
+		if ( MathF.Abs( denom ) < 1e-5f )
+			return false;
+
+		var t = (plane.Distance - Vector3.Dot( plane.Normal, origin )) / denom;
+		hit = origin + dir * t;
+		return true;
 	}
 }

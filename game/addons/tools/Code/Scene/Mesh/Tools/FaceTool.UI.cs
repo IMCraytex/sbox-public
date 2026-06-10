@@ -108,6 +108,22 @@ partial class FaceTool
 					var row = new Widget { Layout = Layout.Row() };
 					row.Layout.Spacing = 4;
 
+					CreateButton( "Inset Faces", "select_all", "", () => _faceTool.InsetFaces(), _faces.Length > 0, row.Layout );
+
+					var insetControl = ControlWidget.Create( tool.GetSerialized().GetProperty( nameof( InsetAmount ) ) );
+					insetControl.FixedHeight = Theme.ControlHeight;
+					insetControl.ToolTip = "Inset Amount";
+					row.Layout.Add( insetControl );
+
+					row.Layout.AddStretchCell();
+
+					group.Add( row );
+				}
+
+				{
+					var row = new Widget { Layout = Layout.Row() };
+					row.Layout.Spacing = 4;
+
 					CreateButton( "Slice", "grid_4x4", "mesh.quad-slice", QuadSlice, _faces.Length > 0, row.Layout );
 
 					var control = ControlWidget.Create( tool.GetSerialized().GetProperty( nameof( NumCuts ) ) );
@@ -139,14 +155,13 @@ partial class FaceTool
 				row2.Spacing = 4;
 
 				CreateButton( "Push/Pull", "open_in_full", "mesh.pushpull-tool", OpenPushPullTool, true, row2 );
+				CreateButton( "Smart Extrude", "expand", "mesh.smart-extrude-tool", OpenSmartExtrudeTool, _faces.Length > 0, row2 );
 				CreateButton( "Rectangle / Window", "crop_square", "mesh.face-rect-tool", OpenFaceRectTool, true, row2 );
 
 				row2.AddStretchCell();
 
 				group.Add( row2 );
 			}
-
-			BuildVolumeUI();
 
 			BuildTextureUI( so, target );
 
@@ -274,41 +289,20 @@ partial class FaceTool
 			_meshTool.CurrentTool = tool;
 		}
 
+		[Shortcut( "mesh.smart-extrude-tool", "", typeof( SceneViewWidget ) )]
+		void OpenSmartExtrudeTool()
+		{
+			var tool = new SmartExtrudeTool( nameof( FaceTool ) );
+			tool.Manager = _meshTool.Manager;
+			_meshTool.CurrentTool = tool;
+		}
+
 		[Shortcut( "mesh.face-rect-tool", "", typeof( SceneViewWidget ) )]
 		void OpenFaceRectTool()
 		{
 			var tool = new FaceRectTool( nameof( FaceTool ) );
 			tool.Manager = _meshTool.Manager;
 			_meshTool.CurrentTool = tool;
-		}
-
-		void BuildVolumeUI()
-		{
-			var toolSo = _faceTool.GetSerialized();
-			var group = AddGroup( "Create Volume", collapsible: true );
-
-			var typeControl = ControlWidget.Create( toolSo.GetProperty( nameof( FaceTool.VolumeType ) ) );
-			typeControl.FixedHeight = Theme.ControlHeight;
-			group.Add( typeControl );
-
-			var padControl = ControlWidget.Create( toolSo.GetProperty( nameof( FaceTool.VolumePadding ) ) );
-			padControl.FixedHeight = Theme.ControlHeight;
-			group.Add( padControl );
-
-			{
-				var row = Layout.Row();
-				row.Spacing = 4;
-
-				var previewControl = ControlWidget.Create( toolSo.GetProperty( nameof( FaceTool.VolumePreview ) ) );
-				previewControl.FixedHeight = Theme.ControlHeight;
-				row.Add( previewControl );
-				row.Add( new Label { Text = "Show Preview" } );
-				row.AddStretchCell();
-
-				group.Add( row );
-			}
-
-			CreateButton( "Create Volume", "add_box", "", () => _faceTool.CreateVolume(), _faces.Length > 0, group );
 		}
 
 		[Shortcut( "mesh.fast-texture-tool", "CTRL+G", typeof( SceneViewWidget ) )]

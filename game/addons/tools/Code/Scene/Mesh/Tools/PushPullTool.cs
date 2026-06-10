@@ -1,18 +1,25 @@
+using HalfEdgeMesh;
+
 namespace Editor.MeshEditor;
 
 /// <summary>
-/// SketchUp-style push/pull. Hover a face and drag along its normal to extrude it outward (pull)
-/// or push it inward (recess). Reuses <see cref="PolygonMesh.ExtrudeFaces"/> so connecting walls are
-/// created automatically. Launched from the Face tool and returns to it when cancelled.
+/// SketchUp-style push/pull. Hover a face and drag along its normal. Coplanar-bounded faces extrude (clean
+/// recess/bump with reveal walls); faces bounded by transverse walls slide so those walls stretch to follow.
+/// Push a coplanar-bounded face past the opposite surface and it clamps to "Cut Through", carving a welded
+/// opening. All behaviour comes from the shared <see cref="MeshPushPull"/> core. Launched from the Face tool.
 /// </summary>
 [Alias( "tools.pushpull-tool" )]
-public sealed class PushPullTool( string returnTool = nameof( FaceTool ) ) : EditorTool
+public sealed partial class PushPullTool( string returnTool = nameof( FaceTool ) ) : EditorTool
 {
 	MeshFace _face;
 	bool _dragging;
 	Vector3 _startWorld;
 	Vector3 _worldNormal;
 	float _offset;
+	float _thickness;
+	bool _coplanar;
+
+	bool IsThroughCut => _offset < 0.0f && _coplanar && _thickness >= 1.0f && -_offset >= _thickness - 0.01f;
 
 	public override void OnUpdate()
 	{
@@ -47,6 +54,8 @@ public sealed class PushPullTool( string returnTool = nameof( FaceTool ) ) : Edi
 			_startWorld = hitPos;
 			_offset = 0.0f;
 			_dragging = true;
+			_thickness = MeshPushPull.WallThickness( hover.Component.Mesh, hover.Handle );
+			_coplanar = MeshPushPull.HasCoplanarNeighbour( hover.Component.Mesh, hover.Handle );
 		}
 	}
 
@@ -60,6 +69,10 @@ public sealed class PushPullTool( string returnTool = nameof( FaceTool ) ) : Edi
 
 		_offset = SnapOffset( ClosestDistanceAlongAxis( _startWorld, _worldNormal, Gizmo.CurrentRay ) );
 
+		// Clamp an inward push so it lands exactly on a clean through-cut rather than overshooting.
+		if ( _coplanar && _thickness >= 1.0f && _offset < -_thickness )
+			_offset = -_thickness;
+
 		DrawPreview();
 
 		if ( !Gizmo.IsLeftMouseDown )
@@ -71,20 +84,24 @@ public sealed class PushPullTool( string returnTool = nameof( FaceTool ) ) : Edi
 
 	void Commit()
 	{
-		if ( MathF.Abs( _offset ) < 0.01f || !_face.IsValid() )
+		if ( !_face.IsValid() )
+			return;
+
+		if ( !IsThroughCut && MathF.Abs( _offset ) < 0.01f )
 			return;
 
 		var component = _face.Component;
 		var handle = _face.Handle;
+		var through = IsThroughCut;
 
 		using var scope = SceneEditorSession.Scope();
 
-		using ( SceneEditorSession.Active.UndoScope( "Push/Pull Face" )
+		using ( SceneEditorSession.Active.UndoScope( through ? "Push Through (Cut Hole)" : "Push/Pull Face" )
 			.WithComponentChanges( component )
 			.Push() )
 		{
-			var localOffset = component.WorldRotation.Inverse * (_worldNormal * _offset);
-			component.Mesh.ExtrudeFaces( [handle], out var newFaces, out _, localOffset );
+			MeshPushPull.Apply( component, handle, _offset, allowThrough: true, out var newFaces );
+
 			component.Mesh.ComputeFaceTextureCoordinatesFromParameters();
 			component.RebuildMesh();
 
@@ -94,7 +111,7 @@ public sealed class PushPullTool( string returnTool = nameof( FaceTool ) ) : Edi
 		}
 	}
 
-	void Cancel()
+	internal void Cancel()
 	{
 		_dragging = false;
 		_face = default;
@@ -110,9 +127,6 @@ public sealed class PushPullTool( string returnTool = nameof( FaceTool ) ) : Edi
 		return offset;
 	}
 
-	/// <summary>
-	/// Parameter (distance) along the axis (origin + t*dir) closest to the given ray.
-	/// </summary>
 	static float ClosestDistanceAlongAxis( Vector3 origin, Vector3 dir, Ray ray )
 	{
 		var w0 = origin - ray.Position;
@@ -120,7 +134,7 @@ public sealed class PushPullTool( string returnTool = nameof( FaceTool ) ) : Edi
 		var d = Vector3.Dot( dir, w0 );
 		var e = Vector3.Dot( ray.Forward, w0 );
 
-		var denom = 1.0f - b * b; // dir and ray.Forward are unit length
+		var denom = 1.0f - b * b;
 		if ( MathF.Abs( denom ) < 1e-5f )
 			return 0.0f;
 
@@ -145,9 +159,11 @@ public sealed class PushPullTool( string returnTool = nameof( FaceTool ) ) : Edi
 		if ( verts.Length < 2 )
 			return;
 
-		var delta = _worldNormal * _offset;
+		var through = IsThroughCut;
+		var drawOffset = through ? -_thickness : _offset;
+		var delta = _worldNormal * drawOffset;
 
-		Gizmo.Draw.Color = _offset >= 0 ? Color.Green : Color.Orange;
+		Gizmo.Draw.Color = through ? Color.Red : (_offset >= 0 ? Color.Green : Color.Orange);
 		Gizmo.Draw.LineThickness = 2;
 
 		for ( int i = 0; i < verts.Length; ++i )
@@ -161,6 +177,7 @@ public sealed class PushPullTool( string returnTool = nameof( FaceTool ) ) : Edi
 		}
 
 		var center = verts.Aggregate( Vector3.Zero, ( sum, v ) => sum + v ) / verts.Length;
-		Gizmo.Draw.ScreenText( $"{_offset:0.#}", Gizmo.Camera.ToScreen( center + delta ), size: 16 );
+		var label = through ? "Cut Through" : $"{_offset:0.#}";
+		Gizmo.Draw.ScreenText( label, Gizmo.Camera.ToScreen( center + delta ), size: 16 );
 	}
 }
